@@ -11,6 +11,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/aperture.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/eventfd.h>
 #include <linux/file.h>
@@ -41,6 +42,149 @@
 static bool nointxmask;
 static bool disable_vga;
 static bool disable_idle_d3;
+
+/*
+ * wool: AMD Granite Ridge integrated GPU (GC 10.3.6, SMU and PSP 13.0.5).
+ *
+ * A guest that dies while its driver is loaded never tells the PSP and the
+ * SMU that it is gone. Once the IOMMU mapping is removed the graphics block
+ * hangs, the SMU stops answering, and only a reboot brings the GPU back.
+ * Do here what amdgpu does when it lets go of the device: keep the graphics
+ * block powered, destroy the PSP rings, then ask the SMU for a MODE2 reset.
+ * Guest memory is still mapped at this point.
+ *
+ * The same is needed when the guest reboots by itself after a crash: the VM
+ * stays, and its firmware would hang on the GPU the dead driver left behind.
+ * QEMU asks for a device reset then.
+ */
+#define WOOL_GPU		0x13c0
+#define WOOL_GFXOFF		BIT(0)
+#define WOOL_PSP_RING		BIT(1)
+#define WOOL_MODE2		BIT(2)
+
+static int wool_gpu_cleanup = WOOL_GFXOFF | WOOL_PSP_RING | WOOL_MODE2;
+module_param(wool_gpu_cleanup, int, 0644);
+MODULE_PARM_DESC(wool_gpu_cleanup, "Clean up the AMD iGPU when a guest closes or resets it: 1 = keep GFX powered, 2 = destroy PSP rings, 4 = MODE2 reset (default 7)");
+
+/* Byte offsets in the register BAR */
+#define WOOL_PCIE_INDEX2	0x00038
+#define WOOL_PCIE_DATA2		0x0003c
+#define WOOL_FB_LOCATION	0x0a570
+#define WOOL_PSP_C2PMSG_64	0x58200
+#define WOOL_PSP_C2PMSG_81	0x58244
+/* SMU mailbox, reached through the index/data pair */
+#define WOOL_SMU_MSG		0x3b10508
+#define WOOL_SMU_RESP		0x3b10984
+#define WOOL_SMU_ARG		0x3b10988
+
+#define WOOL_MSG_TEST			1
+#define WOOL_MSG_MODE_RESET		10
+#define WOOL_MSG_DISALLOW_GFXOFF	23
+#define WOOL_PSP_DESTROY_RINGS		0x00030000
+#define WOOL_PSP_CMD_MASK		0x000f0000
+#define WOOL_PSP_INIT_RING		0x00010000
+
+static bool wool_is_gpu(struct pci_dev *pdev)
+{
+	return pdev->vendor == PCI_VENDOR_ID_ATI && pdev->device == WOOL_GPU &&
+	       READ_ONCE(wool_gpu_cleanup);
+}
+
+static u32 wool_smn_read(void __iomem *mmio, u32 reg)
+{
+	writel(reg, mmio + WOOL_PCIE_INDEX2);
+	readl(mmio + WOOL_PCIE_INDEX2);
+	return readl(mmio + WOOL_PCIE_DATA2);
+}
+
+static void wool_smn_write(void __iomem *mmio, u32 reg, u32 val)
+{
+	writel(reg, mmio + WOOL_PCIE_INDEX2);
+	readl(mmio + WOOL_PCIE_INDEX2);
+	writel(val, mmio + WOOL_PCIE_DATA2);
+	readl(mmio + WOOL_PCIE_DATA2);
+}
+
+static u32 wool_smu_wait(void __iomem *mmio, int ms)
+{
+	u32 resp;
+
+	while (!(resp = wool_smn_read(mmio, WOOL_SMU_RESP)) && ms-- > 0)
+		usleep_range(1000, 1500);
+	return resp;
+}
+
+/* Returns the SMU's answer: 1 = OK, 0 = none */
+static u32 wool_smu_send(void __iomem *mmio, u32 msg, u32 arg)
+{
+	wool_smn_write(mmio, WOOL_SMU_RESP, 0);
+	wool_smn_write(mmio, WOOL_SMU_ARG, arg);
+	wool_smn_write(mmio, WOOL_SMU_MSG, msg);
+	return wool_smu_wait(mmio, 1000);
+}
+
+static void wool_gpu_release(struct pci_dev *pdev, const char *why)
+{
+	int todo = READ_ONCE(wool_gpu_cleanup), ms;
+	void __iomem *mmio;
+	u32 val, sos, ring;
+	u16 cmd;
+
+	/* Memory decoding is off when QEMU resets, or the guest turned it off */
+	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+	if (!(cmd & PCI_COMMAND_MEMORY))
+		pci_write_config_word(pdev, PCI_COMMAND, cmd | PCI_COMMAND_MEMORY);
+
+	mmio = pci_ioremap_bar(pdev, 5);
+	if (!mmio) {
+		pci_warn(pdev, "wool: cannot map registers\n");
+		goto out_cmd;
+	}
+
+	sos = readl(mmio + WOOL_PSP_C2PMSG_81);
+	ring = readl(mmio + WOOL_PSP_C2PMSG_64);
+	val = wool_smu_wait(mmio, 100);
+	pci_dbg(pdev, "wool: guest %s, command 0x%04x, PSP 0x%08x ring 0x%08x, SMU 0x%x\n",
+		why, cmd, sos, ring, val);
+	if (sos == U32_MAX || val == U32_MAX)
+		goto out;
+
+	val = wool_smu_send(mmio, WOOL_MSG_TEST, 0);
+	if (val != 1) {
+		pci_warn(pdev, "wool: SMU does not answer (0x%x)\n", val);
+		goto out;
+	}
+
+	/* The SMU leaves this unanswered once a driver has let go of the GPU */
+	if ((todo & WOOL_GFXOFF) && (ring & WOOL_PSP_CMD_MASK) == WOOL_PSP_INIT_RING) {
+		val = wool_smu_send(mmio, WOOL_MSG_DISALLOW_GFXOFF, 0);
+		pci_dbg(pdev, "wool: keep GFX powered: 0x%x\n", val);
+	}
+
+	if (todo & WOOL_PSP_RING) {
+		writel(WOOL_PSP_DESTROY_RINGS, mmio + WOOL_PSP_C2PMSG_64);
+		msleep(20);
+		for (ms = 0; ms < 500; ms++) {
+			val = readl(mmio + WOOL_PSP_C2PMSG_64);
+			if (val & BIT(31))
+				break;
+			usleep_range(1000, 1500);
+		}
+		pci_dbg(pdev, "wool: destroy PSP rings: 0x%08x\n", val);
+	}
+
+	if (todo & WOOL_MODE2) {
+		val = wool_smu_send(mmio, WOOL_MSG_MODE_RESET, 2);
+		msleep(50);
+		pci_dbg(pdev, "wool: MODE2 reset: 0x%x, FB location 0x%08x\n",
+			val, readl(mmio + WOOL_FB_LOCATION));
+	}
+out:
+	iounmap(mmio);
+out_cmd:
+	if (!(cmd & PCI_COMMAND_MEMORY))
+		pci_write_config_word(pdev, PCI_COMMAND, cmd);
+}
 
 static void vfio_pci_eventfd_rcu_free(struct rcu_head *rcu)
 {
@@ -619,6 +763,9 @@ void vfio_pci_core_disable(struct vfio_pci_core_device *vdev)
 	 */
 	vfio_pci_set_power_state(vdev, PCI_D0);
 
+	if (wool_is_gpu(pdev))
+		wool_gpu_release(pdev, "closed");
+
 	/* Stop the device from further DMA */
 	pci_clear_master(pdev);
 
@@ -994,7 +1141,7 @@ static int vfio_pci_ioctl_get_info(struct vfio_pci_core_device *vdev,
 
 	info.flags = VFIO_DEVICE_FLAGS_PCI;
 
-	if (vdev->reset_works)
+	if (vdev->reset_works || wool_is_gpu(vdev->pdev))
 		info.flags |= VFIO_DEVICE_FLAGS_RESET;
 
 	info.num_regions = VFIO_PCI_NUM_REGIONS + vdev->num_regions;
@@ -1224,9 +1371,10 @@ static int vfio_pci_ioctl_set_irqs(struct vfio_pci_core_device *vdev,
 static int vfio_pci_ioctl_reset(struct vfio_pci_core_device *vdev,
 				void __user *arg)
 {
-	int ret;
+	bool gpu = wool_is_gpu(vdev->pdev);
+	int ret = 0;
 
-	if (!vdev->reset_works)
+	if (!vdev->reset_works && !gpu)
 		return -EINVAL;
 
 	vfio_pci_zap_and_down_write_memory_lock(vdev);
@@ -1243,7 +1391,10 @@ static int vfio_pci_ioctl_reset(struct vfio_pci_core_device *vdev,
 	vfio_pci_set_power_state(vdev, PCI_D0);
 
 	vfio_pci_dma_buf_move(vdev, true);
-	ret = pci_try_reset_function(vdev->pdev);
+	if (gpu)
+		wool_gpu_release(vdev->pdev, "reset");
+	else
+		ret = pci_try_reset_function(vdev->pdev);
 	if (__vfio_pci_memory_enabled(vdev))
 		vfio_pci_dma_buf_move(vdev, false);
 	up_write(&vdev->memory_lock);
