@@ -4947,6 +4947,7 @@ void amdgpu_device_fini_hw(struct amdgpu_device *adev)
 		amdgpu_amdkfd_device_fini_sw(adev);
 
 	amdgpu_device_ip_fini_early(adev);
+	psp_wool_tmr_forget(adev);
 
 	amdgpu_irq_fini_hw(adev);
 

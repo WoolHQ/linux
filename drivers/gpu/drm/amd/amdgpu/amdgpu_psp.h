@@ -359,6 +359,8 @@ struct spirom_bo {
 };
 #endif
 
+#define WOOL_RANGES 4
+
 struct psp_context {
 	struct amdgpu_device		*adev;
 	struct psp_ring			km_ring;
@@ -390,6 +392,11 @@ struct psp_context {
 	/* tmr buffer */
 	struct amdgpu_bo		*tmr_bo;
 	uint64_t			tmr_mc_addr;
+
+	/* wool: VRAM that was locked at load, or the place asked for the TMR */
+	struct amdgpu_bo		*wool_bo[WOOL_RANGES];
+	int				wool_ranges;	/* locked ranges found */
+	u64				wool_found;	/* offset of the first */
 
 	/* asd firmware */
 	const struct firmware		*asd_fw;
@@ -629,6 +636,9 @@ bool amdgpu_psp_tos_reload_needed(struct amdgpu_device *adev);
 int amdgpu_psp_reg_program_no_ring(struct psp_context *psp, uint32_t val,
 				   enum psp_reg_prog_id id);
 void amdgpu_psp_debugfs_init(struct amdgpu_device *adev);
+void psp_wool_tmr_reserve(struct amdgpu_device *adev);
+void psp_wool_tmr_release(struct amdgpu_device *adev);
+void psp_wool_tmr_forget(struct amdgpu_device *adev);
 int amdgpu_psp_get_fw_type(struct amdgpu_firmware_info *ucode,
 			   enum psp_gfx_fw_type *type);
 

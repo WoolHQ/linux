@@ -858,6 +858,203 @@ static int psp_load_toc(struct psp_context *psp,
 	return ret;
 }
 
+/*
+ * wool: the PSP keeps the TMR locked until the computer restarts, even though
+ * it reports success for DESTROY_TMR. Locked memory reads as all ones and
+ * ignores writes, so whatever is placed there is lost: a guest that gets the
+ * GPU after this driver draws noise, and after a guest this driver cannot even
+ * talk to the PSP if its GART table lands there. So look for locked ranges
+ * before anything is allocated in VRAM, keep them out of the allocator and use
+ * the one that is there as the TMR again.
+ */
+static int wool_tmr_mb = -1;
+module_param(wool_tmr_mb, int, 0644);
+MODULE_PARM_DESC(wool_tmr_mb, "Place the PSP TMR at this VRAM offset in MB (default -1 = let the driver choose). Not used if a range is locked already: it cannot move before a restart");
+
+/* Where the PSP has locked the TMR, for unprivileged programs to read */
+static int wool_tmr_locked_mb = -1;
+
+/* Only the driver knows the answer: ignore a value given at module load. */
+static int wool_tmr_locked_set(const char *val, const struct kernel_param *kp)
+{
+	return 0;
+}
+
+static const struct kernel_param_ops wool_tmr_locked_ops = {
+	.set = wool_tmr_locked_set,
+	.get = param_get_int,
+};
+module_param_cb(wool_tmr_locked_mb, &wool_tmr_locked_ops, &wool_tmr_locked_mb, 0444);
+MODULE_PARM_DESC(wool_tmr_locked_mb, "VRAM offset in MB where the PSP has locked the TMR, -1 = no GPU in use, or not certain, such as when another range was locked first (read-only)");
+
+#define WOOL_TMR_SIZE (10 * SZ_1M)
+
+static bool wool_supported(struct amdgpu_device *adev)
+{
+	return (adev->flags & AMD_IS_APU) && !amdgpu_sriov_vf(adev) &&
+	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 6);
+}
+
+/*
+ * Same path as amdgpu_device_mm_access(), which does nothing once the DRM
+ * device is unplugged and so cannot be used while unloading.
+ */
+static u32 wool_vram(struct amdgpu_device *adev, u64 pos, bool write, u32 v)
+{
+	unsigned long flags;
+
+	if (!write)
+		amdgpu_device_invalidate_hdp(adev, NULL);
+	spin_lock_irqsave(&adev->mmio_idx_lock, flags);
+	WREG32_NO_KIQ(0x0, (u32)pos | 0x80000000);	/* mmMM_INDEX */
+	WREG32_NO_KIQ(0x6, (u32)(pos >> 31));		/* mmMM_INDEX_HI */
+	if (write)
+		WREG32_NO_KIQ(0x1, v);			/* mmMM_DATA */
+	else
+		v = RREG32_NO_KIQ(0x1);
+	spin_unlock_irqrestore(&adev->mmio_idx_lock, flags);
+	if (write)
+		amdgpu_device_flush_hdp(adev, NULL);
+	return v;
+}
+
+/* Locked memory reads as ones and ignores writes. Other memory is left as it was. */
+static bool wool_locked(struct amdgpu_device *adev, u64 pos)
+{
+	u32 v;
+
+	if (wool_vram(adev, pos, false, 0) != 0xffffffff)
+		return false;
+	wool_vram(adev, pos, true, 0);
+	v = wool_vram(adev, pos, false, 0);
+	wool_vram(adev, pos, true, 0xffffffff);
+	return v == 0xffffffff;
+}
+
+/* True if the TMR is in VRAM; offset is then its place there. */
+static bool wool_tmr_offset(struct psp_context *psp, u64 *offset)
+{
+	if (!wool_supported(psp->adev) || !psp->tmr_bo ||
+	    psp->tmr_bo->tbo.resource->mem_type != TTM_PL_VRAM)
+		return false;
+	*offset = psp->tmr_mc_addr - psp->adev->gmc.vram_start;
+	return true;
+}
+
+static void wool_hold(struct amdgpu_device *adev, u64 offset, u64 size, struct amdgpu_bo **bo)
+{
+	int r = -EINVAL;
+
+	if (offset + size <= adev->gmc.real_vram_size)
+		r = amdgpu_bo_create_kernel_at(adev, offset, size, bo, NULL);
+	if (r) {
+		*bo = NULL;
+		dev_warn(adev->dev, "wool: cannot reserve %llu-%llu MB (%d)\n",
+			 offset >> 20, (offset + size) >> 20, r);
+	}
+}
+
+/*
+ * Called when only the fixed firmware and pre-OS reservations exist. Later,
+ * the driver's own buffers may already be in a locked range.
+ */
+void psp_wool_tmr_reserve(struct amdgpu_device *adev)
+{
+	struct psp_context *psp = &adev->psp;
+	u64 pos, start = 0, size = adev->gmc.real_vram_size;
+	int mb = wool_tmr_mb, ranges = 0;
+	bool in = false;
+
+	if (!wool_supported(adev))
+		return;
+
+	for (pos = 0; pos <= size; pos += SZ_1M) {
+		bool locked = pos < size && wool_locked(adev, pos);
+
+		if (locked && !in) {
+			start = pos;
+		} else if (!locked && in) {
+			dev_dbg(adev->dev, "wool: locked %llu-%llu MB\n", start >> 20, pos >> 20);
+			if (!ranges)
+				psp->wool_found = start;
+			if (ranges < WOOL_RANGES)
+				wool_hold(adev, start, pos - start, &psp->wool_bo[ranges]);
+			ranges++;
+		}
+		in = locked;
+	}
+	psp->wool_ranges = ranges;
+	dev_dbg(adev->dev, "wool: scanned %llu MB, %d locked ranges\n", size >> 20, ranges);
+
+	if (ranges > 1)
+		dev_warn(adev->dev, "wool: %d locked ranges, cannot tell which is the TMR, the driver places it\n",
+			 ranges);
+	else if (ranges && mb >= 0 && psp->wool_found != (u64)mb << 20)
+		dev_warn(adev->dev, "wool: the TMR is locked at %llu MB until a restart, not using wool_tmr_mb=%d\n",
+			 psp->wool_found >> 20, mb);
+	else if (!ranges && mb >= 0)
+		wool_hold(adev, (u64)mb << 20, WOOL_TMR_SIZE, &psp->wool_bo[0]);
+}
+
+void psp_wool_tmr_release(struct amdgpu_device *adev)
+{
+	int i;
+
+	for (i = 0; i < WOOL_RANGES; i++)
+		amdgpu_bo_free_kernel(&adev->psp.wool_bo[i], NULL, NULL);
+}
+
+/*
+ * The PSP can answer without an error and still keep an older lock. If that
+ * one merely overlaps the place asked for, the place looks locked too.
+ */
+static void wool_tmr_report(struct psp_context *psp, u64 offset, u32 status)
+{
+	struct amdgpu_device *adev = psp->adev;
+	bool locked = wool_locked(adev, offset);
+
+	if (locked && (!psp->wool_ranges || psp->wool_found == offset)) {
+		WRITE_ONCE(wool_tmr_locked_mb, offset >> 20);
+		dev_dbg(adev->dev, "wool: TMR locked at %llu MB, status 0x%x\n",
+			offset >> 20, status);
+	} else {
+		dev_warn(adev->dev, "wool: TMR asked for at %llu MB is %s, status 0x%x, %d ranges were locked before\n",
+			 offset >> 20, locked ? "locked" : "NOT locked", status, psp->wool_ranges);
+	}
+}
+
+/*
+ * Called before the PSP is given a TMR, when it is told to give it up, and at
+ * the end of amdgpu_device_fini_hw(). The last is for a PSP block that failed
+ * after the TMR was locked: its hw_fini is skipped. A probe that fails after
+ * amdgpu_driver_load_kms() has succeeded reaches none of these.
+ */
+void psp_wool_tmr_forget(struct amdgpu_device *adev)
+{
+	if (wool_supported(adev))
+		WRITE_ONCE(wool_tmr_locked_mb, -1);
+}
+
+/* Give the TMR the range held for it. Without one the driver chooses. */
+static void wool_tmr_place(struct psp_context *psp, int size)
+{
+	struct amdgpu_device *adev = psp->adev;
+	struct amdgpu_bo *bo = psp->wool_bo[0];
+
+	if (!bo || psp->wool_ranges > 1)
+		return;
+	if (size > amdgpu_bo_size(bo)) {
+		dev_warn(adev->dev, "wool: the TMR needs %d KB, only %lu KB are held for it\n",
+			 size >> 10, amdgpu_bo_size(bo) >> 10);
+		return;
+	}
+	psp->tmr_bo = bo;
+	psp->wool_bo[0] = NULL;
+	psp->tmr_mc_addr = amdgpu_bo_gpu_offset(bo);
+	dev_dbg(adev->dev, "wool: TMR of %d KB placed at %llu MB\n", size >> 10,
+		(psp->tmr_mc_addr - adev->gmc.vram_start) >> 20);
+}
+
 /* Set up Trusted Memory Region */
 static int psp_tmr_init(struct psp_context *psp)
 {
@@ -865,6 +1062,8 @@ static int psp_tmr_init(struct psp_context *psp)
 	int tmr_size;
 	void *tmr_buf;
 	void **pptr;
+
+	psp_wool_tmr_forget(psp->adev);
 
 	/*
 	 * According to HW engineer, they prefer the TMR address be "naturally
@@ -889,6 +1088,8 @@ static int psp_tmr_init(struct psp_context *psp)
 		}
 	}
 
+	if (!psp->tmr_bo && !psp->boot_time_tmr)
+		wool_tmr_place(psp, tmr_size);
 	if (!psp->tmr_bo && !psp->boot_time_tmr) {
 		pptr = amdgpu_sriov_vf(psp->adev) ? &tmr_buf : NULL;
 		ret = amdgpu_bo_create_kernel(psp->adev, tmr_size,
@@ -915,6 +1116,7 @@ static bool psp_skip_tmr(struct psp_context *psp)
 
 static int psp_tmr_load(struct psp_context *psp)
 {
+	u64 offset;
 	int ret;
 	struct psp_gfx_cmd_resp *cmd;
 
@@ -930,6 +1132,9 @@ static int psp_tmr_load(struct psp_context *psp)
 
 	ret = psp_cmd_submit_buf(psp, NULL, cmd,
 				 psp->fence_buf_mc_addr);
+
+	if (!ret && wool_tmr_offset(psp, &offset))
+		wool_tmr_report(psp, offset, cmd->resp.status);
 
 	release_psp_cmd_buf(psp);
 
@@ -947,11 +1152,15 @@ static void psp_prep_tmr_unload_cmd_buf(struct psp_context *psp,
 
 static int psp_tmr_unload(struct psp_context *psp)
 {
+	u64 offset;
 	int ret;
 	struct psp_gfx_cmd_resp *cmd;
 
 	if (psp_skip_tmr(psp))
 		return 0;
+
+	/* Not left to psp_resume(): other blocks resume first and can fail. */
+	psp_wool_tmr_forget(psp->adev);
 
 	cmd = acquire_psp_cmd_buf(psp);
 
@@ -960,6 +1169,10 @@ static int psp_tmr_unload(struct psp_context *psp)
 
 	ret = psp_cmd_submit_buf(psp, NULL, cmd,
 				 psp->fence_buf_mc_addr);
+
+	if (!ret && wool_tmr_offset(psp, &offset))
+		dev_dbg(psp->adev->dev, "wool: destroyed TMR, status 0x%x, %s\n", cmd->resp.status,
+			wool_locked(psp->adev, offset) ? "STILL locked" : "unlocked");
 
 	release_psp_cmd_buf(psp);
 
