@@ -1,0 +1,14 @@
+# Which kernel this is. Sourced by the scripts in this folder.
+# shellcheck shell=bash disable=SC2034
+
+# The Ubuntu kernel that was merged last. The tag is Ubuntu-$UBUNTU.
+UBUNTU=7.0.0-56.56
+# What `uname -r` prints. Raise the number before `-wool` with every release on the same Ubuntu kernel.
+RELEASE=7.0.14-56.4-wool
+# The build tools come from the Ubuntu archive as it was at this time.
+SNAPSHOT=20261225T120000Z
+
+REVISION=${RELEASE%-wool}
+VERSION=$UBUNTU+wool${REVISION##*.}
+IMAGE=linux-image-${RELEASE}_${VERSION}_amd64.deb
+PACKAGE=wool-kernel_${VERSION}_amd64.deb

@@ -1,0 +1,9 @@
+Package: wool-kernel
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Wool <wool@wool.invalid>
+Section: admin
+Priority: optional
+Description: Linux kernel that Wool Setup installs
+ A patched Ubuntu kernel that can give the GPU to a virtual machine and take it
+ back. This package only carries it: 'win --setup' installs and signs it.
