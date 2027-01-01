@@ -1,0 +1,41 @@
+# Builds the package into a draft release. Merging the pull request publishes that same package.
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [wool/version]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          . wool/version
+          if [[ $(gh release view "$VERSION" --json isDraft --jq .isDraft) == false ]]; then
+            echo "$VERSION is already published. Raise the number in RELEASE in wool/version."
+            exit 1
+          fi
+          git fetch --depth 1 origin tag "Ubuntu-$UBUNTU"
+          wool/build.sh
+          gh release view "$VERSION" || gh release create "$VERSION" --draft --title "$VERSION" --notes "The kernel package that Wool installs."
+          gh release upload --clobber "$VERSION" "wool/dist/$PACKAGE"
+
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: wool
+      - run: . wool/version && gh release edit "$VERSION" --draft=false --target "$GITHUB_SHA"

@@ -1,0 +1,44 @@
+# Opens a pull request when Ubuntu has released a new kernel.
+name: Update
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  merge:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: wool
+      - id: ubuntu
+        run: |
+          . wool/version
+          sudo apt-get update -qq
+          new=$(apt-cache show --no-all-versions linux-image-generic | sed -n 's/^Version: //p')
+          if dpkg --compare-versions "$new" gt "$UBUNTU" && ! git ls-remote --exit-code origin "ubuntu-$new"; then
+            echo "new=$new" >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.ubuntu.outputs.new
+        env:
+          NEW: ${{ steps.ubuntu.outputs.new }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --unshallow
+          wool/merge-ubuntu.sh "$NEW"
+          git push origin "HEAD:refs/heads/ubuntu-$NEW" "Ubuntu-$NEW"
+          gh workflow run build.yml --ref "ubuntu-$NEW"
+          gh pr create --head "ubuntu-$NEW" --title "Merge Ubuntu-$NEW" \
+            --body "The build puts the package into a draft release. Install it, run \`win\` and \`lin\`, then merge this to publish it."
